@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.venv-model/
+*.log
+
+# Node
+node_modules/
+dist/
+.vite/
+npm-debug.log*
+
+# Build artifacts
+artifacts/
+
+# IDE
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,142 @@
+name: ocr-webapp
+
+# Three runtime profiles:
+#   (none)  — only the api is required; the api auto-detects which model
+#             backend is up and routes accordingly.
+#   gpu     — adds the SGLang container (NVIDIA runtime, CUDA base image).
+#   cpu     — adds the transformers worker (CPU; runs on amd64 + arm64).
+#   apple   — alias of `cpu`; documented separately because Apple Silicon
+#             running in Docker uses CPU (MPS is not exposed to containers).
+#
+# Usage:
+#   docker compose --profile gpu  up --build   # NVIDIA GPU box
+#   docker compose --profile cpu  up --build   # any Linux server / Mac (CPU)
+#   docker compose up --build                  # API alone, point it at an
+#                                                external backend via env vars
+
+x-api-env: &api-env
+  SGLANG_URL: ${SGLANG_URL:-http://sglang:10000}
+  TRANSFORMERS_URL: ${TRANSFORMERS_URL:-http://transformers:10001}
+  SGLANG_MODEL: ${SGLANG_MODEL:-Unlimited-OCR}
+  MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-20}"
+  MAX_CONCURRENT_JOBS: "${MAX_CONCURRENT_JOBS:-4}"
+  IMAGE_MODE: ${IMAGE_MODE:-gundam}
+  NGRAM_WINDOW: "${NGRAM_WINDOW:-128}"
+  # auto | sglang | transformers — `auto` (default) probes at startup.
+  OCR_BACKEND: ${OCR_BACKEND:-auto}
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      platforms:
+        - linux/amd64
+        - linux/arm64
+    image: ocr-webapp/api:latest
+    container_name: ocr-api
+    restart: unless-stopped
+    platform: ${API_PLATFORM:-linux/amd64}
+    environment:
+      <<: *api-env
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"
+    volumes:
+      - artifacts:/artifacts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
+
+  # ---- GPU backend (NVIDIA only) -------------------------------------------
+  sglang:
+    build:
+      context: .
+      dockerfile: infra/sglang/Dockerfile
+      args:
+        UNLIMITED_OCR_REF: ${UNLIMITED_OCR_REF:-main}
+    image: ocr-webapp/sglang:latest
+    container_name: ocr-sglang
+    restart: unless-stopped
+    profiles: ["gpu"]
+    runtime: nvidia
+    platform: linux/amd64
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      HF_HOME: /cache/huggingface
+      TRANSFORMERS_CACHE: /cache/huggingface
+    volumes:
+      - hf_cache:/cache/huggingface
+    ports:
+      - "${SGLANG_HOST_PORT:-10000}:10000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:10000/v1/models"]
+      interval: 30s
+      timeout: 10s
+      start_period: 10m
+      retries: 20
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${GPU_COUNT:-1}
+              capabilities: [gpu]
+
+  # ---- CPU / Apple Silicon backend -----------------------------------------
+  transformers:
+    build:
+      context: .
+      dockerfile: backend/transformers_worker/Dockerfile
+      platforms:
+        - linux/amd64
+        - linux/arm64
+    image: ocr-webapp/transformers:latest
+    container_name: ocr-transformers
+    restart: unless-stopped
+    profiles: ["cpu", "apple"]
+    platform: ${TRANSFORMERS_PLATFORM:-linux/amd64}
+    environment:
+      MODEL_NAME: ${MODEL_NAME:-baidu/Unlimited-OCR}
+      DEVICE: ${DEVICE:-auto}
+      TORCH_DTYPE: ${TORCH_DTYPE:-auto}
+      HF_HOME: /cache/huggingface
+      TRANSFORMERS_CACHE: /cache/huggingface
+    volumes:
+      - hf_cache:/cache/huggingface
+    ports:
+      - "${TRANSFORMERS_HOST_PORT:-10001}:10001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:10001/v1/models',timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15m
+      retries: 20
+    # Pin RAM if you want; commented out so compose works on small boxes.
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 16G
+
+  # ---- Optional standalone web tier ----------------------------------------
+  # web:
+  #   build:
+  #     context: .
+  #     dockerfile: infra/web/Dockerfile
+  #   image: ocr-webapp/web:latest
+  #   container_name: ocr-web
+  #   restart: unless-stopped
+  #   profiles: ["split-web"]
+  #   depends_on:
+  #     api:
+  #       condition: service_healthy
+  #   ports:
+  #     - "${WEB_HOST_PORT:-8080}:80"
+
+volumes:
+  artifacts:
+    name: ocr-webapp_artifacts
+  hf_cache:
+    name: ocr-webapp_hf_cache
